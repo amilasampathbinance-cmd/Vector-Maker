@@ -1,0 +1,170 @@
+
+import os
+import io
+from flask import Flask, request, send_file, render_template_string
+from PIL import Image
+import vtracer
+import cairosvg
+
+app = Flask(__name__)
+UPLOAD_FOLDER = "uploads"
+OUTPUT_FOLDER = "outputs"
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+os.makedirs(OUTPUT_FOLDER, exist_ok=True)
+
+HTML = """
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Vector Tool V2</title>
+<style>
+body { font-family: Arial, sans-serif; background: #111; color: #fff; text-align: center; padding: 20px; }
+.card { background: #1e1e1e; padding: 25px; border-radius: 15px; max-width: 520px; margin: auto; }
+h2 { margin: 0 0 10px 0; }
+p { color: #aaa; font-size: 14px; }
+input, select { width: 100%; padding: 12px; margin: 10px 0; border-radius: 8px; border: none; box-sizing: border-box; }
+button { background: #f4c542; color: #000; border: none; padding: 14px; border-radius: 10px; font-weight: bold; cursor: pointer; width: 100%; margin-top: 10px; font-size: 16px; }
+button.secondary { background: #fff; }
+.result { margin-top: 20px; display: none; }
+.result a { display: block; background: #fff; color: #000; padding: 12px; border-radius: 10px; margin: 8px 0; text-decoration: none; font-weight: bold; }
+.preview { max-width: 100%; margin-top: 15px; border-radius: 10px; }
+</style>
+</head>
+<body>
+<div class="card">
+<h2>VECTOR TOOL V2</h2>
+<p>Upload JPG / PNG - Download EPS / AI - No Re-Trace Needed</p>
+<form id="form" enctype="multipart/form-data">
+<input type="file" name="image" id="imageInput" accept="image/*" required>
+<label>Number of Colors</label>
+<select name="colors">
+<option value="2">2 Colors</option>
+<option value="3" selected>3 Colors</option>
+<option value="4">4 Colors</option>
+<option value="5">5 Colors</option>
+<option value="6">6 Colors</option>
+</select>
+<label>Detail / Smoothness</label>
+<select name="mode">
+<option value="spline" selected>Spline - Smooth Pen Tool Style</option>
+<option value="polygon">Polygon - Sharp Edges</option>
+</select>
+<button type="submit" id="convertBtn">CONVERT TO VECTOR</button>
+</form>
+<img id="preview" class="preview" style="display:none;">
+<div id="status" style="margin-top:15px;"></div>
+<div class="result" id="result">
+<a id="epsLink" href="#">DOWNLOAD EPS FILE</a>
+<a id="aiLink" href="#">DOWNLOAD AI FILE</a>
+<a id="svgLink" href="#">DOWNLOAD SVG FILE</a>
+</div>
+</div>
+<script>
+document.getElementById('imageInput').addEventListener('change', function(e){
+    const url = URL.createObjectURL(e.target.files[0]);
+    const img = document.getElementById('preview');
+    img.src = url;
+    img.style.display = 'block';
+});
+document.getElementById('form').addEventListener('submit', async function(e){
+    e.preventDefault();
+    const btn = document.getElementById('convertBtn');
+    const status = document.getElementById('status');
+    btn.disabled = true;
+    btn.innerText = 'CONVERTING... PLEASE WAIT';
+    status.innerText = 'Upscaling and Vectorizing...';
+    const formData = new FormData(this);
+    const res = await fetch('/convert', { method: 'POST', body: formData });
+    const data = await res.json();
+    if(data.success){
+        status.innerText = 'Done! Open EPS / AI in Illustrator. No Image Trace needed.';
+        document.getElementById('result').style.display = 'block';
+        document.getElementById('epsLink').href = '/download/' + data.eps;
+        document.getElementById('aiLink').href = '/download/' + data.ai;
+        document.getElementById('svgLink').href = '/download/' + data.svg;
+    } else {
+        status.innerText = 'Error: ' + data.error;
+    }
+    btn.disabled = false;
+    btn.innerText = 'CONVERT TO VECTOR';
+});
+</script>
+</body>
+</html>
+"""
+
+@app.route('/')
+def index():
+    return render_template_string(HTML)
+
+@app.route('/convert', methods=['POST'])
+def convert():
+    try:
+        if 'image' not in request.files:
+            return {"success": False, "error": "No image uploaded"}, 400
+        file = request.files['image']
+        if file.filename == '':
+            return {"success": False, "error": "No file selected"}, 400
+
+        colors = int(request.form.get('colors', 3))
+        mode = request.form.get('mode', 'spline')
+
+        base_name = os.path.splitext(file.filename)[0]
+        base_name = "".join(c for c in base_name if c.isalnum() or c in ('-', '_')).strip() or "vector"
+        input_path = os.path.join(UPLOAD_FOLDER, base_name + ".png")
+        upscaled_path = os.path.join(UPLOAD_FOLDER, base_name + "_upscaled.png")
+        svg_path = os.path.join(OUTPUT_FOLDER, base_name + ".svg")
+        eps_path = os.path.join(OUTPUT_FOLDER, base_name + ".eps")
+        ai_path = os.path.join(OUTPUT_FOLDER, base_name + ".ai")
+        pdf_path = os.path.join(OUTPUT_FOLDER, base_name + ".pdf")
+
+        img = Image.open(file.stream).convert("RGB")
+        img.save(input_path, "PNG")
+
+        new_w = img.width * 4
+        new_h = img.height * 4
+        upscaled = img.resize((new_w, new_h), Image.LANCZOS)
+        upscaled.save(upscaled_path, "PNG")
+
+        vtracer.convert_image_to_svg_py(
+            upscaled_path,
+            svg_path,
+            colormode='color',
+            color_precision=colors,
+            filter_speckle=4,
+            corner_threshold=60,
+            splice_threshold=45,
+            path_precision=2,
+            mode=mode,
+            hierarchical='stacked'
+        )
+
+        with open(svg_path, 'rb') as f:
+            svg_data = f.read()
+
+        cairosvg.svg2ps(bytestring=svg_data, write_to=eps_path)
+
+        cairosvg.svg2pdf(bytestring=svg_data, write_to=pdf_path)
+        with open(pdf_path, 'rb') as src, open(ai_path, 'wb') as dst:
+            dst.write(src.read())
+
+        return {
+            "success": True,
+            "eps": base_name + ".eps",
+            "ai": base_name + ".ai",
+            "svg": base_name + ".svg"
+        }
+    except Exception as e:
+        return {"success": False, "error": str(e)}, 500
+
+@app.route('/download/<filename>')
+def download(filename):
+    path = os.path.join(OUTPUT_FOLDER, filename)
+    if not os.path.exists(path):
+        return "File not found", 404
+    return send_file(path, as_attachment=True)
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=5000, debug=True)
